@@ -1,6 +1,32 @@
 // POST /.netlify/functions/chat  { message, session_id, history }
-const { createClient } = require("@supabase/supabase-js");
 const crypto = require("crypto");
+
+// --- Supabase REST helpers (no supabase-js, so no WebSocket/Node-version issues) ---
+const sbUrl = () => (process.env.SUPABASE_URL || "").replace(/\/+$/, "");
+function sbHeaders(extra) {
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY || "";
+  const h = { apikey: key, "Content-Type": "application/json", ...(extra || {}) };
+  if (key.startsWith("eyJ")) h.Authorization = "Bearer " + key; // legacy JWT keys only
+  return h;
+}
+async function sbCount(table, filters) {
+  const res = await fetch(`${sbUrl()}/rest/v1/${table}?select=id&${filters}`, {
+    method: "HEAD",
+    headers: sbHeaders({ Prefer: "count=exact" }),
+  });
+  if (!res.ok) { console.error("Supabase count error:", res.status); return 0; }
+  const total = parseInt((res.headers.get("content-range") || "").split("/")[1], 10);
+  return Number.isNaN(total) ? 0 : total;
+}
+async function sbInsert(table, rows) {
+  const res = await fetch(`${sbUrl()}/rest/v1/${table}`, {
+    method: "POST",
+    headers: sbHeaders({ Prefer: "return=minimal" }),
+    body: JSON.stringify(rows),
+  });
+  if (!res.ok) return { ok: false, status: res.status, text: await res.text() };
+  return { ok: true };
+}
 
 const MODEL = "claude-haiku-4-5-20251001"; // cheap + fast, fine for a site assistant
 const MAX_USER_MSGS_PER_IP_10MIN = 10;
@@ -55,12 +81,6 @@ exports.handler = async (event) => {
   const session_id = String(data.session_id || "").replace(/[^a-zA-Z0-9-]/g, "").slice(0, 64) || "anon";
   const history = cleanHistory(data.history);
 
-  const supabase = createClient(
-    process.env.SUPABASE_URL,
-    process.env.SUPABASE_SERVICE_ROLE_KEY,
-    { auth: { persistSession: false } }
-  );
-
   const ip = (event.headers["x-nf-client-connection-ip"] ||
               event.headers["x-forwarded-for"] || "unknown").split(",")[0].trim();
   const ip_hash = crypto.createHash("sha256")
@@ -68,17 +88,13 @@ exports.handler = async (event) => {
 
   // Rate limit per IP
   const tenMin = new Date(Date.now() - 10 * 60 * 1000).toISOString();
-  const { count: ipCount } = await supabase.from("chat_messages")
-    .select("id", { count: "exact", head: true })
-    .eq("ip_hash", ip_hash).eq("role", "user").gte("created_at", tenMin);
+  const ipCount = await sbCount("chat_messages", `ip_hash=eq.${ip_hash}&role=eq.user&created_at=gte.${encodeURIComponent(tenMin)}`);
   if ((ipCount || 0) >= MAX_USER_MSGS_PER_IP_10MIN)
     return json(429, { error: "You're sending messages too fast. Please wait a few minutes." });
 
   // Daily budget cap (protects your API bill)
   const dayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-  const { count: dayCount } = await supabase.from("chat_messages")
-    .select("id", { count: "exact", head: true })
-    .eq("role", "user").gte("created_at", dayAgo);
+  const dayCount = await sbCount("chat_messages", `role=eq.user&created_at=gte.${encodeURIComponent(dayAgo)}`);
   if ((dayCount || 0) >= MAX_USER_MSGS_PER_DAY_TOTAL)
     return json(503, { error: "The assistant is busy right now. Please use the contact form or email ciphraix@gmail.com." });
 
@@ -107,11 +123,11 @@ exports.handler = async (event) => {
     return json(502, { error: "Sorry, I'm having trouble right now. Please use the contact form or email ciphraix@gmail.com." });
   }
 
-  const { error } = await supabase.from("chat_messages").insert([
+  const ins = await sbInsert("chat_messages", [
     { session_id, role: "user", content: message, ip_hash },
     { session_id, role: "assistant", content: reply.slice(0, 4000), ip_hash },
   ]);
-  if (error) console.error("Supabase chat insert error:", error.message);
+  if (!ins.ok) console.error("Supabase chat insert error:", ins.status, ins.text);
 
   return json(200, { reply });
 };

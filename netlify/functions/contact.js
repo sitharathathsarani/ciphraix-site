@@ -1,6 +1,32 @@
 // POST /.netlify/functions/contact
-const { createClient } = require("@supabase/supabase-js");
 const crypto = require("crypto");
+
+// --- Supabase REST helpers (no supabase-js, so no WebSocket/Node-version issues) ---
+const sbUrl = () => (process.env.SUPABASE_URL || "").replace(/\/+$/, "");
+function sbHeaders(extra) {
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY || "";
+  const h = { apikey: key, "Content-Type": "application/json", ...(extra || {}) };
+  if (key.startsWith("eyJ")) h.Authorization = "Bearer " + key; // legacy JWT keys only
+  return h;
+}
+async function sbCount(table, filters) {
+  const res = await fetch(`${sbUrl()}/rest/v1/${table}?select=id&${filters}`, {
+    method: "HEAD",
+    headers: sbHeaders({ Prefer: "count=exact" }),
+  });
+  if (!res.ok) { console.error("Supabase count error:", res.status); return 0; }
+  const total = parseInt((res.headers.get("content-range") || "").split("/")[1], 10);
+  return Number.isNaN(total) ? 0 : total;
+}
+async function sbInsert(table, rows) {
+  const res = await fetch(`${sbUrl()}/rest/v1/${table}`, {
+    method: "POST",
+    headers: sbHeaders({ Prefer: "return=minimal" }),
+    body: JSON.stringify(rows),
+  });
+  if (!res.ok) return { ok: false, status: res.status, text: await res.text() };
+  return { ok: true };
+}
 
 const json = (statusCode, body) => ({
   statusCode,
@@ -63,12 +89,6 @@ exports.handler = async (event) => {
   if (message.length < 5 || message.length > 5000)
     return json(400, { error: "Message must be 5 to 5000 characters." });
 
-  const supabase = createClient(
-    process.env.SUPABASE_URL,
-    process.env.SUPABASE_SERVICE_ROLE_KEY,
-    { auth: { persistSession: false } }
-  );
-
   // Simple rate limit: max 3 messages per IP per 10 minutes
   const ip = (event.headers["x-nf-client-connection-ip"] ||
               event.headers["x-forwarded-for"] || "unknown").split(",")[0].trim();
@@ -76,19 +96,13 @@ exports.handler = async (event) => {
     .update(ip + (process.env.IP_SALT || "ciphraix")).digest("hex");
 
   const since = new Date(Date.now() - 10 * 60 * 1000).toISOString();
-  const { count } = await supabase
-    .from("contact_messages")
-    .select("id", { count: "exact", head: true })
-    .eq("ip_hash", ip_hash)
-    .gte("created_at", since);
-  if ((count || 0) >= 3) return json(429, { error: "Too many messages. Please try again later." });
+  const count = await sbCount("contact_messages", `ip_hash=eq.${ip_hash}&created_at=gte.${encodeURIComponent(since)}`);
+  if (count >= 3) return json(429, { error: "Too many messages. Please try again later." });
 
-  const { error } = await supabase
-    .from("contact_messages")
-    .insert({ name, email, message, ip_hash });
+  const ins = await sbInsert("contact_messages", { name, email, message, ip_hash });
 
-  if (error) {
-    console.error("Supabase insert error:", error.message);
+  if (!ins.ok) {
+    console.error("Supabase insert error:", ins.status, ins.text);
     return json(500, { error: "Something went wrong. Please email ciphraix@gmail.com." });
   }
   await notifyOwner({ name, email, message });
