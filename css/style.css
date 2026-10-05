@@ -244,3 +244,5 @@ td{color:var(--ink-muted);}
   section{padding:3.4rem 0;}
   .hero{padding:4rem 0 3rem;}
 }
+/* Chatbot hidden until launch */
+.chat-launcher, .chat-panel { display: none !important; }
